@@ -1,0 +1,2 @@
+[sglang.srt.plugins]
+qmon_telemetry = qmon_telemetry:register

@@ -1,0 +1,28 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Qwen4 · 推理监控</title><link rel="icon" type="image/svg+xml" href="/qwen-monitor.svg"><link rel="stylesheet" href="/ui.css"><script defer src="/ui.js"></script></head>
+<body>
+<div id="entry"><form id="login"><img class="logo" src="/qwen-monitor.svg" alt=""><h1>Qwen4 推理监控</h1><p>请使用管理员 API Key 登录</p><input id="key" type="password" aria-label="管理员 API Key" placeholder="sk-…" autocomplete="off" required><button>登录仪表盘　→</button><small id="error" role="alert"></small></form></div>
+<main hidden id="board">
+<header><img class="logo" src="/qwen-monitor.svg" alt=""><h1>Qwen4</h1><span class="sep">/</span>推理监控<span class="spacer"></span><span id="time"></span><button id="logout">退出</button></header>
+<div id="warn" hidden>连接中断，正在重试。当前显示上次采样数据。</div>
+<div class="line heading"><h2 id="model"></h2><span id="status"></span><span class="spacer"></span><span class="meta">SGLang　/　<span id="liveLabel">实时并发 · 0.4 秒</span></span></div>
+<section class="tiles">
+<article><label>执行并发</label><strong id="running"></strong><small id="queue"></small><div class="slots" id="slots"></div></article>
+<article><label>模型内存 <em>PSS</em></label><strong id="ram"></strong><small id="host"></small><div class="bar" id="ramBar"></div></article>
+<article><label>模型显存 <em>VRAM</em></label><strong id="vram"></strong><small id="cards"></small><div class="bar purple" id="vramBar"></div></article>
+<article><label>今日 Token</label><strong id="today"></strong><small id="month"></small><div class="mix" id="mix"></div></article>
+<article id="powerTile"><label>整机功率 <em>估算</em></label><strong id="power"></strong><small id="watts"></small><div id="split" class="mix"></div><button id="more" aria-label="查看整机功率估算明细" title="查看估算明细"></button></article></section>
+<dialog id="powerDialog" aria-labelledby="powerTitle">
+<div class="line"><h3 id="powerTitle">整机功率估算</h3><span class="spacer"></span><button id="close" aria-label="关闭">✕</button></div>
+<strong id="powerBig"></strong><div class="mix" id="bigSplit"></div>
+<div id="items"></div>
+<h4>估算参数</h4>
+<div class="controls"><label>CPU 空闲功率 (W)<input type="number" id="idle" min="0" max="145" value="25"></label><label>其他硬件 (W)<input type="number" id="other" min="0" max="500" value="55"></label><label>电源效率 (%)<input type="number" id="eff" min="50" max="100" value="90"></label></div>
+<p id="method"></p><div class="line"><button id="reset">恢复默认</button><span class="spacer"></span><button id="save">保存到当前浏览器</button></div></dialog>
+<div class="grid"><section class="panel"><div class="line"><h3>推理吞吐</h3><span class="spacer"></span><div id="ranges"><button data-s="60">1 分</button><button class="on" data-s="300">5 分</button><button data-s="1800">30 分</button></div></div>
+<div id="plots"></div></section>
+<section class="panel"><div class="line"><h3>GPU 监控</h3><span class="spacer"></span><span class="meta" id="gpuCount"></span></div><div id="gpu"></div></section></div>
+<section class="panel usage"><div class="line"><h3>API Key 用量</h3><span class="spacer"></span><span class="meta" id="since"></span></div>
+<div class="scroll"><table><thead><tr><th>密钥</th><th>执行并发</th><th>实时请求 · Prefill / 输出</th><th>今日输入</th><th>今日输出</th><th>今日合计</th><th>本月合计</th></tr></thead><tbody id="rows"></tbody></table></div>
+<footer id="note"></footer></section>
+<details><summary>统计说明</summary>整机功率为估算值，可点击卡片查看功率组成和调整假设。吞吐按每次采样区间内的生成或未缓存输入 Token 除以对应阶段的实际忙碌时间计算，空闲为 0。运行中与排队数来自 SGLang。模型内存按服务进程树的 PSS 统计，包含共享内存的分摊部分。模型显存按进程汇总。执行并发只计算调度器正在处理的 Prefill 和输出序列。在途数包括等待、排队和回传中的 HTTP 请求。每条请求以临时编号显示，Prefill 按完成的输入块计速，排除缓存命中。输出速度为近期实际生成的 Token 数除以采样时间。短于采样间隔的阶段显示 —，结束后保留最近一条结果 60 秒。Token 按响应中报告的用量在请求结束时记入服务器当地日期。</details>
+</main></body></html>
