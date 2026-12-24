@@ -4,8 +4,8 @@ sglang **1.0.0**（base: upstream tag `v1.0.0`）上的生产补丁集：在 **2
 **Qwen4-35B-A3B-NVFP4**（MoE 35B/A3B，GDN 线性注意力 + QSA 稀疏全注意力混合架构，TP2，1M 上下文）
 的完整推理栈，含 QSA host-KV、prefill/decode CUDA graph、DFLASH 投机解码、MoE top-k 校准等。
 
-本分支 `dual-3080-patches` = v1.0.0 + 8 个提交（7 组功能补丁 + 本文档）。所有图相关改动均由
-环境变量门控，可单独回退。
+本分支 `dual-3080-patches` = v1.0.0 + 14 个提交（8 组功能补丁 + 稳定性修复 + 监控面板 + 本文档）。
+所有图相关改动均由环境变量门控，可单独回退。
 
 ## 硬件与环境
 
@@ -61,6 +61,8 @@ AIME26 22→24/30，思考 token -18%，prefill -6%，decode +8%。
 
 draft KV ring（`SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1`）、worker_v2/spec_utils 配套调整。
 block size 3，accept rate ~0.55-0.7。
+draft verify 图捕获内存阈值改为 env 门控（`SGLANG_DFLASH_GRAPH_MIN_GB=0.8`，默认 1.0 会把
+draft 图禁掉；实测 draft 图仅占 0.11GB，0.8 阈值下正常捕获，decode 显著受益）。
 
 ### 6. 多 API key（2 文件）
 
@@ -70,6 +72,15 @@ block size 3，accept rate ~0.55-0.7。
 
 scheduler / model_runner / triton_backend / arg_groups（memory 字段、qwen4_exp override）等配套调整。
 
+### 8. 稳定性修复（2026-12-24，3 提交）
+
+- **PLE 输出掩码改 in-place**（`qwen4_exp.py`）：`torch.where + zeros_like`（2×32MiB 瞬态）
+  → `masked_fill_`，消除长 prefill + 图片并发时 OOM 崩溃点（崩溃栈即 PLE where）
+- **图片/视频解码强制 CPU**（`multimodal_processor_mixin.py`）：GPU decode 在主进程 cuda:0
+  建 CUDA context + 每图 256-786MiB 瞬态；CPU 解码后主进程 GPU 占用归零
+- **capture 槽位宽度守卫**（`prefill_cuda_graph_runner.py`）：请求池被 mamba-cap 等机制缩小
+  时捕获按 `min(max_running_requests, 请求池行数, num_tokens)` 钳制 + 警告日志，防硬断言崩溃
+
 ### 多模态尺寸上限（模型目录配置，非代码）
 
 `preprocessor_config.json` `size.longest_edge: 16777216 → 2073600`（1080p 像素数）。
@@ -77,11 +88,11 @@ scheduler / model_runner / triton_backend / arg_groups（memory 字段、qwen4_e
 192MiB / 管线 576MiB 分配失败）；上限后自动缩至 1440²（~2025 vision tokens），15 种尺寸
 扫描（1×1 ~ 8000×6000，含极端比例/超 cap/低于下限）全过。代价：>1080p 细节丢失。
 
-## 性能（2×3080 20G，实测 2026-12-23）
+## 性能（2×3080 20G，实测 2026-12-23/24）
 
 | 项 | 值 | 备注 |
 |---|---|---|
-| decode（单流） | 73-100 tok/s | 图配置，avail ~1.1GB；非图配置 140.7（avail 1.26GB） |
+| decode（单流，1k 输出） | ~180-190 tok/s（真实 prompt）/ 255-263 tok/s（数字计数类） | max-running 4 + draft 图；按 usage.completion_tokens 计（DFLASH 一个 chunk 含多 token，勿按 SSE chunk 计数） |
 | prefill 128k 冷缓存 | 5190±20 tok/s | 图配置；非图 6393（-19% 为图化代价） |
 | prefill 图 capture | 0.90GB / ~4-5s | [512,2048] 桶；capture 后 avail 1.07-1.13GB |
 | 重放期图池分配 | 0 | 图外瞬态 ~40MiB/chunk 即还（SGLANG_CHUNK_MEMLOG=1 观测） |
@@ -93,6 +104,7 @@ scheduler / model_runner / triton_backend / arg_groups（memory 字段、qwen4_e
 
 显存账（每 rank）：权重 ~11.6GB + QSA device ~2.95GB + 图池 0.90GB + mamba/KV 池 + 激活余量；
 mem-fraction-static 0.82（0.86 会挤掉 ~0.7GB avail，decode 掉到 63 tok/s）。
+max-running-requests 4：QSA resident slice 按请求池行数分配（7→4 行省 ~315MB），avail 1.4-1.6GB。
 
 ## 最终启动配置
 
@@ -112,6 +124,7 @@ exec env \
   SGLANG_QSA_GRAPH_CAPTURE=1 \
   SGLANG_CHUNK_MEMLOG=1 \
   SGLANG_MM_GRAPH_REPLAY=1 \
+  SGLANG_DFLASH_GRAPH_MIN_GB=0.8 \
   ~/venvs/sglang/bin/python -m sglang.launch_server \
   --model-path . \
   --trust-remote-code \
@@ -120,12 +133,13 @@ exec env \
   --port 18080 \
   --served-model-name Qwen4-35b-a3b \
   --mem-fraction-static 0.82 \
-  --max-running-requests 6 \
+  --max-running-requests 4 \
+  --image-processor-backend pil \
   --cuda-graph-bs-prefill 512 2048 \
   --chunked-prefill-size 2048 \
   --attention-backend triton \
   --kv-cache-dtype fp8_e5m2 \
-  --qsa-host-kv 4193408 \
+  --qsa-host-kv 4000000 \
   --qsa-indexer-dtype fp8_e4m3 \
   --qsa-kv-resident-rows 32768 \
   --hybrid-cache-checkpoints-level 3 \
@@ -146,21 +160,38 @@ exec env \
 
 要点：`--chunked-prefill-size 2048` 必须 ≤ 最大 prefill 图桶（否则 eager 大 chunk + 图池 = OOM）；
 `--disable-custom-all-reduce` 必须（dynbar1 P2P 补丁）；`mem-fraction-static` 勿调（QSA host-KV 下
-KV 池 host 固定，0.86→0.82 白捡 ~0.7GB avail）。
+KV 池 host 固定，0.86→0.82 白捡 ~0.7GB avail）；`--image-processor-backend pil` 必开
+（auto 会把图片预处理放主进程 cuda:0，256-786MiB 瞬态）；`SGLANG_DFLASH_GRAPH_MIN_GB=0.8`
+否则 draft 图被 1.0GB 默认阈值禁用。
 
 ## 验证套件（~/tests，未入库）
 
 AIME26（基线 24/30）、31K 前缀 AIME、mm_suite 图片问答 A/B、15 尺寸形状扫描、31-32K 事实召回、
-ghost 多请求、fill 显存压测、128k prefill bench、形状边界扫描。
+ghost 多请求、fill 显存压测、128k prefill bench、形状边界扫描、decode 1k 输出基准（usage 计数）。
+
+## 监控界面（qwen-monitor，monitor/）
+
+与 sglang 同机部署的计量网关 + 仪表盘（aiohttp，无前端框架，纯 HTML/JS/CSS）：
+
+- **计量网关**（8080/8081）：按 API key 记账（SQLite daily 表，输入/输出 token 含缓存读），
+  SSE 流式透传 + usage 解析；key 校验走外部 `access.sha256`/`labels.json`（代码零密钥）
+- **仪表盘**（8787，仅 localhost）：登录制；GPU 利用率/温度/功耗/显存（nvidia-smi + psutil，
+  按进程树归因）、decode/prefill 速率（/v1/loads 差分）、每 key 用量（今日/本月）、
+  实时请求流（排队/prefill/decode 阶段、每序列进度）
+- **telemetry 插件**（plugin/qmon_telemetry.py）：经 sglang HookRegistry 只读挂钩
+  （queue/launch/process_batch_result），经 Unix datagram 上报，不携带 prompt/输出/密钥；
+  由启动脚本 PYTHONPATH 注入，与网关解耦（面板停了不拖慢推理）
+- 部署：systemd user service（`qwen-monitor.service`），独立 venv，状态目录
+  `~/.local/state/qwen-monitor/`（access.sha256 / labels.json / usage.sqlite / events.sock）
 
 ## 已知取舍
 
 - 128k prefill -19%（vs 无图）/ -5%（vs 图+eager attention）：图化与统一慢路径代价，稳定性优先
-- decode 73-100 tok/s：avail ~1.1GB 低于 1.2GB 健康线；rescue = replayssm-spec+cap26（+0.55GB）未启用
-- DFLASH draft 图被内存守卫自动禁用（draft eager）
+- decode ~180-190 tok/s（真实 prompt，max-running 4 + draft 图）：avail ~1.4GB 高于 1.2GB 健康线
 - prefix=0 prefill 走 fp8 staging（与 decode 数值语义一致；temp0 轨迹与非图配置有分叉，AIME 持平）
 - >1080p 图片细节丢失（OOM 修复代价）
 - 图外 eager 区（indexer/PLE/GDN break、vision encoder）仍有动态分配面，但压测免疫外部占显存
+- 多轮会话 prefix 命中存在退化（缓存命中后插入的节点不可再匹配，长上下文重复 prefill）——排查中
 
 ## 补丁重打说明
 
