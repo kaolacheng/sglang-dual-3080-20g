@@ -142,6 +142,7 @@ exec env \
   --qsa-host-kv 4000000 \
   --qsa-indexer-dtype fp8_e4m3 \
   --qsa-kv-resident-rows 32768 \
+  --mamba-track-interval 64 \
   --hybrid-cache-checkpoints-level 3 \
   --enable-hierarchical-cache \
   --hicache-size 1 \
@@ -191,7 +192,17 @@ ghost 多请求、fill 显存压测、128k prefill bench、形状边界扫描、
 - prefix=0 prefill 走 fp8 staging（与 decode 数值语义一致；temp0 轨迹与非图配置有分叉，AIME 持平）
 - >1080p 图片细节丢失（OOM 修复代价）
 - 图外 eager 区（indexer/PLE/GDN break、vision encoder）仍有动态分配面，但压测免疫外部占显存
-- 多轮会话 prefix 命中存在退化（缓存命中后插入的节点不可再匹配，长上下文重复 prefill）——排查中
+- **多轮会话 prefix 命中退化（已修文本部分，2026-12-24）**：mamba 状态快照默认每 256 token
+  一次，命中前缀后短 extend（<64）+ 短 decode（<256）的请求 `mamba_last_track_seqlen=None`
+  → 完成时 `effective_cache_len=0` → 整节点不插入树 → 下一轮从旧页重 prefill。
+  **修复：`--mamba-track-interval 64`**（=page_size，decode 快照降到页粒度）。验证：
+  c1 miss→c2 命中 31488→c3（含 c2 回复）命中 **31552**（修复前恒 31488）；纯文本多轮
+  t6 从 full-miss 5.6s → 命中 0.4s。代价：快照频率 ×4（~31MB/次 D2D，可忽略）
+- **带图请求 prefix 完全隔离（上游设计，未修）**：`bind_multimodal_cache_namespace` 把带图
+  请求的 cache_salt 设为图片集合哈希，radix 树按 salt 分区——**每换一个图片集合整个上下文
+  全量重 prefill**（实测 [P31.5k,img1]→5.9s、+img2→5.9s、同图组重复→0.4s 命中）。
+  正确修复需双相命名空间（文本前缀段 salt=None + 媒体段 salt=hash，match/insert 分段），
+  触及 radix/mamba 热路径，待评估
 
 ## 补丁重打说明
 
