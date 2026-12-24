@@ -1741,6 +1741,27 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     num_tokens,
                 ),
             )
+            if n_req < int(
+                getattr(self.model_runner.server_args, "max_running_requests", 1) or 1
+            ):
+                # The pool can shrink below max_running_requests (mamba-cap
+                # derived sizing under a smaller mem_fraction_static); capture
+                # at the pool width so the bs <= max_bs assert cannot fire.
+                logger.warning(
+                    "QSA graph capture: request pool has %d rows (< "
+                    "max_running_requests=%d); capturing %d dummy requests "
+                    "per bucket",
+                    self.max_bs,
+                    int(
+                        getattr(
+                            self.model_runner.server_args,
+                            "max_running_requests",
+                            1,
+                        )
+                        or 1
+                    ),
+                    n_req,
+                )
             base, rem = divmod(num_tokens, n_req)
             capture_seq_lens = [
                 base + (1 if i < rem else 0) for i in range(n_req)
