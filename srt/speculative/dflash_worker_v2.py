@@ -1244,7 +1244,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     self.gpu_id,
                     group=get_parallel().tp_group,
                 )
-                if available_mem < 1.0:
+                if available_mem < float(os.environ.get("SGLANG_DFLASH_GRAPH_MIN_GB", "1.0")):
                     capture_decode_cuda_graph = False
                     logger.warning(
                         "Disable DFLASH draft cuda graph because only %.2f GB GPU "
