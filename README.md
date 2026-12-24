@@ -1,120 +1,169 @@
-# SGLang: Fast inference for LLMs and multimodal models
+# sglang-dual-3080-20g
 
-<p align="center" id="sglangtop">
-<img src="https://raw.githubusercontent.com/sgl-project/sglang/main/assets/logo.png" alt="SGLang" width="400">
-</p>
+sglang **1.0.0**（base: upstream tag `v1.0.0`）上的生产补丁集：在 **2×RTX 3080 20GB** 上运行
+**Qwen4-35B-A3B-NVFP4**（MoE 35B/A3B，GDN 线性注意力 + QSA 稀疏全注意力混合架构，TP2，1M 上下文）
+的完整推理栈，含 QSA host-KV、prefill/decode CUDA graph、DFLASH 投机解码、MoE top-k 校准等。
 
-<p align="center">
-  <a href="https://pypi.org/project/sglang/"><img src="https://img.shields.io/pypi/v/sglang?style=flat&amp;label=PyPI&amp;labelColor=555555&amp;color=orange" alt="PyPI version"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-green?style=flat&amp;labelColor=555555" alt="License: Apache 2.0"></a>
-  <a href="https://pypistats.org/packages/sglang"><img src="https://img.shields.io/pypi/dm/sglang?style=flat&amp;label=Downloads&amp;labelColor=555555&amp;color=blue" alt="PyPI downloads per month"></a>
-</p>
+本分支 `dual-3080-patches` = v1.0.0 + 8 个提交（7 组功能补丁 + 本文档）。所有图相关改动均由
+环境变量门控，可单独回退。
 
-<p align="center">
-  <a href="https://docs.sglang.io/">Docs</a> |
-  <a href="https://cookbook.sglang.io/">Cookbook</a> |
-  <a href="https://www.sglang.io/">Website</a> |
-  <a href="https://lmsys.org/blog/">Blog</a> |
-  <a href="https://slack.sglang.io/">Slack</a>
-</p>
+## 硬件与环境
 
-SGLang is an open-source inference framework for large language, vision-language, and diffusion models, optimized for agentic workloads, large-scale serving, and RL rollouts. [SGLang Diffusion](https://docs.sglang.io/docs/sglang-diffusion) is its built-in engine for image, video, audio, and action generation, included in this repository and the `sglang` Python package.
+- 2×RTX 3080 20GB（sm_86），gpu-unlock 已刷写（bf16 满速 115 TFLOPS，冷启动持久）
+- 驱动 615.71.09 + dynbar1 P2P 补丁（BAR1 32G）；FlashInfer PCIe-IPC allreduce（decode +8%）
+  - **必须 `--disable-custom-all-reduce`**（与 dynbar1 补丁不兼容，官方已知）
+- Ubuntu，python 3.12 venv，sglang_kernel 0.4.11
 
-👋 Get started below, or meet the community at [SGLang Events](https://www.sglang.io/events), including meetups, developer meetings, workshops, and office hours.
+## 功能明细（按提交）
 
-> **[SGLang Summit 2026: Meet the builders of open AI](https://www.sglang.io/summit)**<br>
-> **Our flagship annual gathering · November 12–13 · San Francisco**
->
-> Go deep on inference, training, and AI hardware through technical talks, live demos, and hands-on workshops. Bring your deployment challenges and meet the engineers and researchers building the stack.
+### 1. QSA host-KV（核心，14 文件）
 
-## Get Started
+全量 KV 权威副本驻留 **pinned host 内存**（`--qsa-host-kv 4193408`，fp8_e5m2，K+V 各 10GB/rank），
+device 侧仅保留：压缩索引 ~1.25GiB + resident rows（`--qsa-kv-resident-rows 32768`，~1.09GiB）
++ 固定 staging ~537MB。新增模块：
 
-Pull the Docker image, which includes SGLang and its dependencies:
+- `srt/mem_cache/qsa_host_kv.py`：host 池管理、resident 环、prefill union-gather / full-copy
+  prefetch（固定 staging、generation-bitmap 捕获安全模式）、prefill/decode 行交换
+- `srt/mem_cache/host_kv.py`：device kernel 直写 pinned host 的 scatter（捕获安全）
+- `srt/mem_cache/hisparse_global_lru.py`：host 池 LRU
+- `qsa_kv_pool.py` / `memory_pool.py` / `kv_cache_configurator.py` / `hybrid_pool_assembler.py`：池装配
+- `qsa/{config,kernel,mqa,qsa_indexer,sparse_attn}.py`：QSA indexer 与稀疏注意力 kernel
+- `qwen_sparse_attn_backend.py`：prefill/decode 全路径 + **图捕获安全形态**（见提交 2）
+- `unified_radix_cache.py`：**hicache KV 旁路**——qsa_host_kv 开启时 hicache 跳过 full-KV backup
+  （权威副本在 host，避免双写打架与 IMA 风险；hicache 只管 mamba host 池 4GB）
+
+### 2. QSA attention 进 prefill CUDA graph（2 文件 + 提交 1 的门控部分）
+
+上游 BCG（breakable CUDA graph）把 attention 一律留作 eager break。本补丁把 QSA prefill
+attention **捕获进图**（`SGLANG_QSA_GRAPH_CAPTURE=1`）：
+
+- 统一慢路径（always full-copy prefetch，固定 staging 视图，淘汰动态形状 union-gather 进图需求）
+- 固定 grid kernel + device 侧 seq_lens（消 pageable H2D / nonzero / 掩码索引 / host 标量）
+- ck attention 显式 max_q（消 `.item()` 同步）+ 图内 zero-tail kernel（MoE amax 契约）
+- runner：capture dummy 按请求槽位宽度捕获（min(max_running_requests, 请求池实际行数)——池可能被 mamba-cap 等机制缩小，12-24 实证）+ 静态 buffer 尾清零（ghost 防护）+ bs 守卫
+- 多模态 prefill 进图（`SGLANG_MM_GRAPH_REPLAY=1`）：放开上游保守守卫（管道本已齐全：
+  input_embeds slot / composed embeds 回填 / HC sidechannel pack-restore）
+- 效果：prefill 张量图池内分配（池 0.90GB capture 期定死，重放零新增分配；图外瞬态 ~40MiB/chunk 即还），
+  **外部程序占满显存时服务不再 OOM**（压测 40 请求全过）
+
+### 3. MoE top-k 12 + token_alpha 校准（5 文件）
+
+上游 PR #57197 手工移植 + token_alpha 校准（arXiv:2612.13386 Eq.4）：`num_experts_per_tok=12`
+override + `SGLANG_MOE_TOPK_CALIB=token_alpha SGLANG_MOE_K_TRAIN=8`。
+AIME26 22→24/30，思考 token -18%，prefill -6%，decode +8%。
+含 `model_config.py` draft-override 修复（draft 模型 json override 泄漏 TypeError）。
+
+### 4. int8 marlin lm_head（2 新文件）
+
+`SGLANG_LM_HEAD_INT8=1`：lm_head [124160,2048] bf16→int8 per-channel（485→242MiB/rank，marlin kernel）。
+
+### 5. DFLASH 投机解码改进（3 文件）
+
+draft KV ring（`SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1`）、worker_v2/spec_utils 配套调整。
+block size 3，accept rate ~0.55-0.7。
+
+### 6. 多 API key（2 文件）
+
+`--api-key` 支持逗号分隔多 key（上游仅单 key）；内部健康检查用首 key。
+
+### 7. misc（5 文件）
+
+scheduler / model_runner / triton_backend / arg_groups（memory 字段、qwen4_exp override）等配套调整。
+
+### 多模态尺寸上限（模型目录配置，非代码）
+
+`preprocessor_config.json` `size.longest_edge: 16777216 → 2073600`（1080p 像素数）。
+4096² 图（16.7M px，~16k vision tokens）在正常显存下即 OOM 崩服务（encoder materialize
+192MiB / 管线 576MiB 分配失败）；上限后自动缩至 1440²（~2025 vision tokens），15 种尺寸
+扫描（1×1 ~ 8000×6000，含极端比例/超 cap/低于下限）全过。代价：>1080p 细节丢失。
+
+## 性能（2×3080 20G，实测 2026-12-23）
+
+| 项 | 值 | 备注 |
+|---|---|---|
+| decode（单流） | 73-100 tok/s | 图配置，avail ~1.1GB；非图配置 140.7（avail 1.26GB） |
+| prefill 128k 冷缓存 | 5190±20 tok/s | 图配置；非图 6393（-19% 为图化代价） |
+| prefill 图 capture | 0.90GB / ~4-5s | [512,2048] 桶；capture 后 avail 1.07-1.13GB |
+| 重放期图池分配 | 0 | 图外瞬态 ~40MiB/chunk 即还（SGLANG_CHUNK_MEMLOG=1 观测） |
+| AIME26 | 24/30（短题）/ 23/30（31K 前缀） | temp0，cap 32768；基线（非图）24/30 |
+| 31-32K 前缀深位事实召回 | 全中（25%/92% 位） | 图重放 host gather 路径 |
+| 显存占用压测 | GPU free≈0 下 40 请求 0 错误 | 含 128k 极端 + 持续 31K 负载 + mm |
+| 图片尺寸扫描 | 15/15 | 1×1 ~ 8000×6000，1080p cap |
+| MoE k12+校准 | AIME26 22→24/30 | 思考 token -18% |
+
+显存账（每 rank）：权重 ~11.6GB + QSA device ~2.95GB + 图池 0.90GB + mamba/KV 池 + 激活余量；
+mem-fraction-static 0.82（0.86 会挤掉 ~0.7GB avail，decode 掉到 63 tok/s）。
+
+## 最终启动配置
 
 ```bash
-docker pull lmsysorg/sglang:latest
+cd ~/models/Qwen4-35B-A3B-NVFP4 || exit 1
+exec env \
+  PATH="$HOME/venvs/sglang/bin:/usr/local/cuda/bin:$PATH" \
+  PYTHONPATH="$HOME/.local/share/qwen-monitor/plugin${PYTHONPATH:+:$PYTHONPATH}" \
+  CUDA_HOME=/usr/local/cuda \
+  SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1 \
+  SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1 \
+  SGLANG_EMBED_TOKENS_HOST_OFFLOAD=1 \
+  SGLANG_LM_HEAD_INT8=1 \
+  SGLANG_HICACHE_MAMBA_HOST_GB=4 \
+  SGLANG_MOE_TOPK_CALIB=token_alpha SGLANG_MOE_K_TRAIN=8 \
+  SGLANG_ENABLE_PCIE_IPC_ALLREDUCE=1 \
+  SGLANG_QSA_GRAPH_CAPTURE=1 \
+  SGLANG_CHUNK_MEMLOG=1 \
+  SGLANG_MM_GRAPH_REPLAY=1 \
+  ~/venvs/sglang/bin/python -m sglang.launch_server \
+  --model-path . \
+  --trust-remote-code \
+  --tp 2 \
+  --host 127.0.0.1 \
+  --port 18080 \
+  --served-model-name Qwen4-35b-a3b \
+  --mem-fraction-static 0.82 \
+  --max-running-requests 6 \
+  --cuda-graph-bs-prefill 512 2048 \
+  --chunked-prefill-size 2048 \
+  --attention-backend triton \
+  --kv-cache-dtype fp8_e5m2 \
+  --qsa-host-kv 4193408 \
+  --qsa-indexer-dtype fp8_e4m3 \
+  --qsa-kv-resident-rows 32768 \
+  --hybrid-cache-checkpoints-level 3 \
+  --enable-hierarchical-cache \
+  --hicache-size 1 \
+  --hicache-write-policy write_back \
+  --api-key '<API_KEY_1>,<API_KEY_2>,...' \
+  --admin-api-key '<ADMIN_KEY>' \
+  --chat-template <model-dir>/tokenizer-compat/chat_template.jinja \
+  --reasoning-parser qwen3 \
+  --tool-call-parser qwen3_coder \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-model-path <qwen4-dflash2-dir> \
+  --speculative-dflash-block-size 3 \
+  --json-model-override-args '{"text_config": {"num_experts_per_tok": 12}}' \
+  --disable-custom-all-reduce
 ```
 
-Alternatively, install SGLang in an activated Python environment with uv:
+要点：`--chunked-prefill-size 2048` 必须 ≤ 最大 prefill 图桶（否则 eager 大 chunk + 图池 = OOM）；
+`--disable-custom-all-reduce` 必须（dynbar1 P2P 补丁）；`mem-fraction-static` 勿调（QSA host-KV 下
+KV 池 host 固定，0.86→0.82 白捡 ~0.7GB avail）。
 
-```bash
-uv pip install --prerelease=allow sglang
-```
+## 验证套件（~/tests，未入库）
 
-Next, launch your model:
+AIME26（基线 24/30）、31K 前缀 AIME、mm_suite 图片问答 A/B、15 尺寸形状扫描、31-32K 事实召回、
+ghost 多请求、fill 显存压测、128k prefill bench、形状边界扫描。
 
-- [Quickstart](https://docs.sglang.io/docs/get-started/quickstart): Run your first model and send a request.
-- [Cookbook](https://cookbook.sglang.io/): Choose your model and hardware to get a ready-to-run launch command.
+## 已知取舍
 
-## Supported Hardware
+- 128k prefill -19%（vs 无图）/ -5%（vs 图+eager attention）：图化与统一慢路径代价，稳定性优先
+- decode 73-100 tok/s：avail ~1.1GB 低于 1.2GB 健康线；rescue = replayssm-spec+cap26（+0.55GB）未启用
+- DFLASH draft 图被内存守卫自动禁用（draft eager）
+- prefix=0 prefill 走 fp8 staging（与 decode 数值语义一致；temp0 轨迹与非图配置有分叉，AIME 持平）
+- >1080p 图片细节丢失（OOM 修复代价）
+- 图外 eager 区（indexer/PLE/GDN break、vision encoder）仍有动态分配面，但压测免疫外部占显存
 
-SGLang supports a wide range of GPUs, TPUs, NPUs, CPUs, and Apple Silicon platforms.
+## 补丁重打说明
 
-| Platform | Representative hardware |
-| --- | --- |
-| [NVIDIA](https://docs.sglang.io/docs/hardware-platforms/nvidia-gpus) | B200/B300/GB200/GB300; H100/H200/H800/H20; A100; RTX 30/40/50 series, RTX 6000 Ada / PRO 6000; DGX Spark, Jetson Orin |
-| [AMD](https://docs.sglang.io/docs/hardware-platforms/amd_gpu) | Instinct MI300X, MI325X, MI350X, MI355X |
-| [Google TPU](https://docs.sglang.io/docs/hardware-platforms/tpu) | v6e, v7; [SGLang-TorchTPU](https://github.com/sgl-project/sglang-torchtpu) / [SGL-JAX](https://github.com/sgl-project/sglang-jax) |
-| Intel ([GPU](https://docs.sglang.io/docs/hardware-platforms/xpu) / [CPU](https://docs.sglang.io/docs/hardware-platforms/cpu_server)) | Arc / Arc Pro B-Series GPUs, Xeon CPUs |
-| [Apple Silicon](https://docs.sglang.io/docs/hardware-platforms/apple_metal) | Macs via Metal / MLX |
-| [Huawei Ascend](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/getting-started/installation) | A2, A3, 950PR/DT NPUs |
-| [Moore Threads](https://docs.sglang.io/docs/hardware-platforms/mthreads_gpu) | MTT S5000 GPUs |
-
-Integrations in progress: AWS Trainium, [Alibaba T-Head PPU](https://github.com/sgl-project/sglang/issues/37519), [Cambricon MLU](https://github.com/sgl-project/sglang/pull/26898), Qualcomm QAIC, MetaX, Hygon HCU/DCU, Iluvatar CoreX, and more.
-
-SGLang-TorchTPU brings the SGLang serving engine to Google TPUs through PyTorch, torch_tpu, and Pallas kernels. It supports LLM and vision-language serving on TPU7x (Ironwood), including tensor and expert parallelism across hosts. SGL-JAX provides the JAX-based TPU serving path.
-
-See the [Cookbook](https://cookbook.sglang.io/) and platform guides for model compatibility and setup.
-
-## SGL Ecosystem
-
-| Area | Projects | Purpose |
-| --- | --- | --- |
-| Diffusion | [SGLang Diffusion](https://docs.sglang.io/docs/sglang-diffusion/installation) | Built into SGLang for image, video, audio, and action generation. |
-| Audio | [SGLang Omni](https://github.com/sgl-project/sglang-omni) | Audio model serving for text-to-speech (TTS) and automatic speech recognition (ASR). |
-| Speculative Decoding | [SpecForge](https://github.com/sgl-project/SpecForge) | Train draft models for speculative decoding and deploy them with SGLang. |
-| RL and Post-Training | [Miles](https://github.com/radixark/miles), [slime](https://github.com/THUDM/slime), [AReaL](https://github.com/inclusionAI/AReaL), [Tunix](https://github.com/google/tunix), [verl](https://github.com/volcengine/verl) | Training frameworks that integrate SGLang for rollout generation. |
-| Deployment and Orchestration | [RBG](https://github.com/sgl-project/rbg), [llm-d](https://llm-d.ai/docs/dev/operations/disaggregation/sglang), [Ray Serve](https://docs.ray.io/en/latest/serve/llm/user-guides/sglang.html), [NVIDIA Dynamo](https://docs.nvidia.com/dynamo/backends/sg-lang/reference-guide) | Deploy and scale SGLang inference services with routing, load balancing, and cluster orchestration. |
-| Education | [Mini-SGLang](https://github.com/sgl-project/mini-sglang), [zero-to-sglang](https://github.com/datawhalechina/zero-to-sglang), [DeepLearning.AI course](https://www.deeplearning.ai/short-courses/efficient-inference-with-sglang-text-and-image-generation/) | Learn inference engine design and efficient text and image generation through code and hands-on courses. |
-
-## Development and Contributing
-
-Contributions are welcome, from bug fixes and documentation to model support and performance improvements.
-
-### Development setup
-
-Start from the `lmsysorg/sglang:dev` Docker image, which provides development tools and most dependencies. Clone or mount your SGLang checkout inside the container, then install it in editable mode from the repository root so tests use your local Python changes:
-
-```bash
-pip install -e "python"
-```
-
-In an activated virtual environment, you can use `uv pip install --prerelease=allow -e "python"` instead. See the [development guide](https://docs.sglang.io/docs/developer_guide/development_guide_using_docker) for container setup and testing.
-
-### Contribute
-
-1. Fork the repository and create a branch for your changes. For larger changes, discuss your proposal in a [GitHub issue](https://github.com/sgl-project/sglang/issues) or on [Slack](https://slack.sglang.io/).
-2. Make your changes, run the relevant tests, and add regression coverage for fixes or new behavior. Run `pre-commit run --all-files` before submitting.
-3. Open a pull request describing the change and how you tested it. Include benchmarks or accuracy evaluations when relevant.
-
-See the [contributor guide](https://docs.sglang.io/docs/developer_guide/contribution_guide) for formatting, testing, and pull request instructions. Documentation contributors can start with the [docs guide](docs/README.md).
-
-## Community and Sponsorship
-
-SGLang is hosted by [LMSYS](https://lmsys.org/about/), a non-profit open-source organization.
-
-- **Community discussions:** Join [Slack](https://slack.sglang.io/) for technical questions and development discussions.
-- **Events:** Find meetups, workshops, and office hours on [SGLang Events](https://www.sglang.io/events).
-- **Updates:** Follow [X](https://x.com/lmsysorg) and [LinkedIn](https://www.linkedin.com/company/sgl-project/) for project updates, and the [LMSYS Blog](https://lmsys.org/blog/) for release announcements and technical articles.
-- **Project resources:** Explore the [documentation](https://docs.sglang.io/), [Cookbook](https://cookbook.sglang.io/), [roadmap](https://roadmap.sglang.io/), [release notes](https://github.com/sgl-project/sglang/releases), [issue tracker](https://github.com/sgl-project/sglang/issues), and [contributor guide](https://docs.sglang.io/docs/developer_guide/contribution_guide).
-- **Contact Us:** For enterprise adoption and deployment, technical consulting, sponsorship, or partnership inquiries, please contact [sglang@lmsys.org](mailto:sglang@lmsys.org).
-- **Contributor sponsorship:** Long-term active SGLang contributors are eligible for coding agent sponsorship, including Cursor, Claude Code, or OpenAI Codex. To apply, email [sglang@lmsys.org](mailto:sglang@lmsys.org) with links to your key commits or pull requests.
-
-## Trusted by Industry and Research
-
-SGLang serves production workloads across AI labs, cloud platforms, enterprises, and universities.
-
-<img src="assets/adoption.png" alt="Organizations adopting SGLang" width="800">
-
-## Acknowledgment
-We learned the design and reused code from the following projects: [Guidance](https://github.com/guidance-ai/guidance), [vLLM](https://github.com/vllm-project/vllm), [LightLLM](https://github.com/ModelTC/lightllm), [FlashInfer](https://github.com/flashinfer-ai/flashinfer), [Outlines](https://github.com/outlines-dev/outlines), and [LMQL](https://github.com/eth-sri/lmql).
+所有改动在 site-packages 层（无独立仓库源）。升级 sglang 会丢失——本分支即补丁存档：
+`git diff v1.0.0 dual-3080-patches` 可重打到任意 1.0.0 树。行为门控 env 独立可关：
+`SGLANG_QSA_GRAPH_CAPTURE` / `SGLANG_MM_GRAPH_REPLAY` / `SGLANG_CHUNK_MEMLOG`。
