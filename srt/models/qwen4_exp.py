@@ -1654,20 +1654,18 @@ class Qwen4ExpPLELayer(nn.Module):
                     ),
                     group=get_parallel().tp_group,
                 )
-                output = torch.where(
-                    valid_tokens,
-                    output,
-                    torch.zeros_like(output),
-                )
+                # In-place mask (was torch.where + zeros_like: two [rows,
+                # hidden] transients per PLE layer call -- the 2x32MiB
+                # allocation that OOM-killed the 2026-12-24 18:40 replay
+                # at 25MiB free). masked_fill_ is allocation-free and
+                # NaN-equivalent to torch.where.
+                output.masked_fill_(~valid_tokens, 0)
             return output
         conv_output = self._short_conv(gated_value_normed, forward_batch, batch)
         output = gated_value + conv_output
         if not batch.use_decode_fast_path:
-            output = torch.where(
-                batch.valid_tokens.unsqueeze(-1),
-                output,
-                torch.zeros_like(output),
-            )
+            # In-place mask, see the sharded branch above (same rationale).
+            output.masked_fill_(~batch.valid_tokens.unsqueeze(-1), 0)
         return _pad_token_rows(output, batch.physical_tokens)
 
 
