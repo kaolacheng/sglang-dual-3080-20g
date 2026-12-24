@@ -198,11 +198,16 @@ ghost 多请求、fill 显存压测、128k prefill bench、形状边界扫描、
   **修复：`--mamba-track-interval 64`**（=page_size，decode 快照降到页粒度）。验证：
   c1 miss→c2 命中 31488→c3（含 c2 回复）命中 **31552**（修复前恒 31488）；纯文本多轮
   t6 从 full-miss 5.6s → 命中 0.4s。代价：快照频率 ×4（~31MB/次 D2D，可忽略）
-- **带图请求 prefix 完全隔离（上游设计，未修）**：`bind_multimodal_cache_namespace` 把带图
-  请求的 cache_salt 设为图片集合哈希，radix 树按 salt 分区——**每换一个图片集合整个上下文
-  全量重 prefill**（实测 [P31.5k,img1]→5.9s、+img2→5.9s、同图组重复→0.4s 命中）。
-  正确修复需双相命名空间（文本前缀段 salt=None + 媒体段 salt=hash，match/insert 分段），
-  触及 radix/mamba 热路径，待评估
+- **带图请求 prefix 完全隔离（已修，2026-12-24）**：1.0.0 `bind_multimodal_cache_namespace`
+  把带图请求 cache_salt 设为图片集合哈希，radix 按 salt 分区——每换图片集全量重 prefill
+  （[P31.5k,img1]→5.9s、+img2→5.9s）。**修复=回移植上游 PR #54426 四哨兵规则**
+  （`SGLANG_MM_PREFIX_SHARE=1`，新模块 `srt/managers/mm_prefix_share.py` + schedule_batch
+  门控分支）：qwen_vl 处理器已把 identity 派生的 4×62-bit 哨兵循环写进图片 span，
+  全 span 绑定时回落 plain salt——文本前缀跨图片集共享，媒体段靠哨兵 token 自区分。
+  验证：跨图片集 5.9s→0.6s（cached 31488/31552/31680），同图组/纯文本无回归，
+  图片问答/数学正确性通过。session/input_embeds/扫描失败自动回落原行为。
+  上游 tier-2/3（media_prefix/MediaCacheProof）被架构门控排除（需 Qwen2.5-VL/无 mamba/无 spec），
+  tier-4 是我们场景的最小正确解
 
 ## 补丁重打说明
 
