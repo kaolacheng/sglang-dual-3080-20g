@@ -203,7 +203,6 @@ exec env \
 
 ## 已知取舍
 
-- 128k prefill -19%（vs 无图）：图化与统一慢路径代价，稳定性优先
 - prefix=0 prefill 走 fp8 staging（temp0 轨迹与非图配置有分叉，AIME 持平）
 - >1080p 图片细节丢失（OOM 修复代价）
 - 图外 eager 区（indexer/PLE/GDN break、vision encoder）仍有动态分配面，但压测免疫外部占显存
