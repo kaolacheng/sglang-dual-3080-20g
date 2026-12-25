@@ -17,13 +17,10 @@
 
 - 推理引擎与服务协议（OpenAI 兼容 API、scheduler、CUDA graph 框架等）继承自
   [sglang](https://github.com/sgl-project/sglang)（Apache-2.0）。
-- **KVstream / KVA 分层显存机制借鉴自 [Strata](https://github.com/Cantileverworks/strata)**
-  （Cantileverworks，"tiered KV cache that keeps chat history out of VRAM"）。
-  **本仓库可能包含来自 Strata 的代码**；凡源自 Strata 的文件（Covered File）依其
-  [Cantilever License 1.0](https://github.com/Cantileverworks/strata/blob/main/LICENSE)
-  分发并保留原有版权/署名声明，修改处已显著标注。"Strata" 名称仅用于描述来源。
-  相关变体 [strata-kv-offload](https://github.com/dqiu1782-code/strata-kv-offload)
-  （Qwen 35B-A3B KV offload，MIT）如被引用亦遵循其许可。
+- **KVstream / KVA 分层显存机制借鉴自 [Strata](https://github.com/Niko1221/Strata)**
+  （消费级硬件推理引擎，其 `kv_stream` / RAM-overflow + VRAM-pool 分层 KV 设计）。
+  **本仓库可能包含来自 Strata 的代码**；Strata 以 [MIT 许可](https://github.com/Niko1221/Strata/blob/main/LICENSE)
+  发布，凡源自 Strata 的代码保留其原有版权与许可声明。"Strata" 名称仅用于描述来源。
 
 ## 核心一：KVstream（KVA）分层显存
 
