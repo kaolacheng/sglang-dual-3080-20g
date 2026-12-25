@@ -90,21 +90,22 @@ scheduler / model_runner / triton_backend / arg_groups（memory 字段、qwen4_e
 
 ## 性能（2×3080 20G，实测 2026-12-23/24）
 
-| 项 | 值 | 备注 |
-|---|---|---|
-| decode（单流，1k 输出） | ~180-190 tok/s（真实 prompt）/ 255-263 tok/s（数字计数类） | max-running 4 + draft 图；按 usage.completion_tokens 计（DFLASH 一个 chunk 含多 token，勿按 SSE chunk 计数） |
-| prefill 128k 冷缓存 | 5190±20 tok/s | 图配置；非图 6393（-19% 为图化代价） |
-| prefill 图 capture | 0.90GB / ~4-5s | [512,2048] 桶；capture 后 avail 1.07-1.13GB |
-| 重放期图池分配 | 0 | 图外瞬态 ~40MiB/chunk 即还（SGLANG_CHUNK_MEMLOG=1 观测） |
-| AIME26 | 24/30（短题）/ 23/30（31K 前缀） | temp0，cap 32768；基线（非图）24/30 |
-| 31-32K 前缀深位事实召回 | 全中（25%/92% 位） | 图重放 host gather 路径 |
-| 显存占用压测 | GPU free≈0 下 40 请求 0 错误 | 含 128k 极端 + 持续 31K 负载 + mm |
-| 图片尺寸扫描 | 15/15 | 1×1 ~ 8000×6000，1080p cap |
-| MoE k12+校准 | AIME26 22→24/30 | 思考 token -18% |
+| 指标 | 实测 |
+|---|---|
+| decode 单流 | **180-190 tok/s**（1k 输出、真实 prompt；可预测文本如数字计数 255-263） |
+| prefill 128k 冷缓存 | **~5250 tok/s**（TTFT ~24.5s；无图 6393，图化代价 ~19%） |
+| AIME26 准确率 | 24/30 短题、23/30 带 31K 前缀（无图基线 24/30，无回归） |
+| 31-32K 前缀深位事实召回 | 全中（验证图重放 host gather 正确性） |
+| 显存压测 | GPU free≈0 下 40 请求 0 错误（128k 极端 + 31K 持续 + 多模态） |
+| 图片尺寸扫描 | 15/15 通过（1×1 ~ 8000×6000，1080p cap） |
 
-显存账（每 rank）：权重 ~11.6GB + QSA device ~2.95GB + 图池 0.90GB + mamba/KV 池 + 激活余量；
-mem-fraction-static 0.82（0.86 会挤掉 ~0.7GB avail，decode 掉到 63 tok/s）。
-max-running-requests 4：QSA resident slice 按请求池行数分配（7→4 行省 ~315MB），avail 1.4-1.6GB。
+测量口径：单流、temp0；decode 按 `usage.completion_tokens` 计（DFLASH 一个 SSE chunk 含多个
+token，勿按 chunk 数）；prefill 为唯一 nonce 冷缓存。
+
+显存账（每 rank）：权重 ~11.6GB + QSA device ~2.95GB + prefill 图池 0.90GB（capture ~4-5s，
+重放期零新增分配，图外瞬态 ~40MiB/chunk 即还）+ mamba/KV 池 + 激活余量；torch avail 1.4-1.6GB。
+mem-fraction-static 0.82（0.86 挤掉 ~0.7GB avail，decode 掉到 63 tok/s）；max-running 4 比 7
+省 ~315MB resident slice。
 
 ## 最终启动配置
 
