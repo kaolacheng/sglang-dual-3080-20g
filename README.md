@@ -41,20 +41,26 @@
 效果：上下文从 32K 涨到 4M，device 显存占用基本不变（KV 在 host），decode 速率不随上下文
 长度显著衰减；31-32K 前缀深位事实召回全中（host gather 正确性）。
 
-## 核心二：性能（2×3080 20G，实测 2026-12-23/24）
+## 核心二：性能（2×3080 20G，实测 2026-12-23/25）
 
 | 指标 | 实测 |
 |---|---|
 | decode 单流 | **180-190 tok/s**（1k 输出、真实 prompt；可预测文本如数字计数 255-263） |
 | 并发（4 流） | 每流 **123-128 tok/s**（聚合 414 tok/s，max-running 4） |
-| prefill 128k 冷缓存 | **~5250 tok/s**（TTFT ~24.5s；无图 6393，图化代价 ~19%） |
+| prefill 128k 冷缓存 | **~6450 tok/s**（TTFT ~20s；撤 prefill 图 + chunk 4096 + FlashInfer PCIe-IPC 跑 prefill AR） |
 | 上下文池 | **4M token**（host 分层，device 不随上下文增长） |
 | AIME26 准确率 | 24/30 短题、23/30 带 31K 前缀（无图基线 24/30，无回归） |
-| 显存压测 | GPU free≈0 下 40 请求 0 错误（128k 极端 + 31K 持续 + 多模态） |
+| 显存压测 | GPU free≈0 下 40 请求 0 错误；4 路并发 64k 上下文 0 OOM（chunk 4096） |
 | 图片尺寸扫描 | 15/15 通过（1×1 ~ 8000×6000，1080p cap） |
 
 测量口径：单流、temp0；decode 按 `usage.completion_tokens` 计（DFLASH 一个 SSE chunk 含多个
 token，勿按 chunk 数）；prefill 为唯一 nonce 冷缓存。
+
+**prefill 加速路径（2026-12-25 定版）**：撤掉 prefill CUDA graph（`--disable-prefill-cuda-graph`，
+内因 OOM 已独立修复，图不再必要）+ `--chunked-prefill-size 4096`（图撤后解除 ≤2048 图桶约束；
+4096 比 8192 慢 ~4% 但 eager 瞬态更小、扛 4 路并发 64k）+ `SGLANG_PCIE_IPC_MAX_NUMEL=33554432`
+（让 prefill 尺寸 allreduce 也走 FlashInfer PCIe-IPC 而非 NCCL，+8%；NCCL 默认只接 decode 尺寸）。
+对比：有图+chunk2048 ~5250 → 撤图+chunk8192+pcie-ipc ~6726（但 64k 并发 OOM）→ **定版 chunk4096+pcie-ipc ~6450 稳定**。
 
 显存账（每 rank）：权重 ~11.6GB + QSA device ~2.95GB + prefill 图池 0.90GB（capture ~4-5s，
 重放期零新增分配，图外瞬态 ~40MiB/chunk 即还）+ mamba/KV 池 + 激活余量；torch avail 1.4-1.6GB。
@@ -79,6 +85,11 @@ host 标量）、ck attention 显式 max_q（消 `.item()` 同步）+ 图内 zer
 宽度捕获 + 静态 buffer 尾清零 + bs 守卫；多模态 prefill 进图（`SGLANG_MM_GRAPH_REPLAY=1`）。
 效果：prefill 张量图池内分配（池 0.90GB capture 期定死，重放零新增分配），**外部程序占满显存时
 服务不再 OOM**（压测 40 请求全过）。
+
+> **注（2026-12-25）**：定版配置已 `--disable-prefill-cuda-graph`（内因 OOM 独立修复后图不再必要，
+> 撤图 + chunk4096 + pcie-ipc prefill AR 反而更快更稳），故 `SGLANG_QSA_GRAPH_CAPTURE` /
+> `SGLANG_MM_GRAPH_REPLAY` 当前 **inert**（代码保留、env 不再设）。KVstream/QSA host-KV 核心
+> 与图无关，eager 下照常工作。本节描述的是图启用时的形态，供回退参考。
 
 ### MoE top-k 12 + token_alpha 校准
 
@@ -133,9 +144,8 @@ exec env \
   SGLANG_HICACHE_MAMBA_HOST_GB=4 \
   SGLANG_MOE_TOPK_CALIB=token_alpha SGLANG_MOE_K_TRAIN=8 \
   SGLANG_ENABLE_PCIE_IPC_ALLREDUCE=1 \
-  SGLANG_QSA_GRAPH_CAPTURE=1 \
+  SGLANG_PCIE_IPC_MAX_NUMEL=33554432 \
   SGLANG_CHUNK_MEMLOG=1 \
-  SGLANG_MM_GRAPH_REPLAY=1 \
   SGLANG_DFLASH_GRAPH_MIN_GB=0.8 \
   SGLANG_MM_PREFIX_SHARE=1 \
   ~/venvs/sglang/bin/python -m sglang.launch_server \
@@ -148,8 +158,8 @@ exec env \
   --mem-fraction-static 0.82 \
   --max-running-requests 4 \
   --image-processor-backend pil \
-  --cuda-graph-bs-prefill 512 2048 \
-  --chunked-prefill-size 2048 \
+  --disable-prefill-cuda-graph \
+  --chunked-prefill-size 4096 \
   --attention-backend triton \
   --kv-cache-dtype fp8_e5m2 \
   --qsa-host-kv 4000000 \
@@ -172,10 +182,12 @@ exec env \
   --disable-custom-all-reduce
 ```
 
-要点：`--chunked-prefill-size 2048` 必须 ≤ 最大 prefill 图桶；`--disable-custom-all-reduce` 必须
-（dynbar1 P2P 补丁）；`mem-fraction-static` 勿调（0.86→0.82 白捡 ~0.7GB avail）；
-`--image-processor-backend pil` 必开（auto 会把图片预处理放主进程 cuda:0）；
-`SGLANG_DFLASH_GRAPH_MIN_GB=0.8` 否则 draft 图被默认阈值禁用。
+要点：`--disable-custom-all-reduce` 必须（dynbar1 P2P 补丁）；`mem-fraction-static` 勿调
+（0.86→0.82 白捡 ~0.7GB avail）；`--image-processor-backend pil` 必开（auto 会把图片预处理放
+主进程 cuda:0）；`SGLANG_DFLASH_GRAPH_MIN_GB=0.8` 否则 draft 图被默认阈值禁用；
+`SGLANG_PCIE_IPC_MAX_NUMEL` 抬高后 prefill 尺寸 allreduce 走 FlashInfer PCIe-IPC（+8%，
+默认只接 decode 尺寸、prefill 回落 NCCL）；`--chunked-prefill-size 4096` 是 eager prefill
+瞬态与速度的甜点（8192 快 ~4% 但 64k 并发会 OOM）。
 
 ## 监控界面（qwen-monitor，monitor/）
 
